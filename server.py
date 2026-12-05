@@ -11,10 +11,13 @@ import json
 import time
 import requests
 import schedule
-from datetime import datetime
-from typing import Dict, List, Optional
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 import logging
 import tempfile
+import gridfs
+from bson import ObjectId
+from pymongo import ReturnDocument
 
 # Import local modules
 from config import Config
@@ -685,115 +688,356 @@ Provide ONLY the analysis, no extra labels or formatting:"""
         except Exception as e:
             logger.error(f"❌ Image upload exception: {str(e)}")
 
-        # Fallback 3: Try uguu.se (anonymous, fast, works reliably for images)
-        try:
-            logger.info(f"📤 Trying uguu.se as image fallback (size: {len(image_bytes)} bytes)...")
-            files = {'files[]': ('overlay.jpg', image_bytes, 'image/jpeg')}
-            response = requests.post('https://uguu.se/upload.php', files=files, timeout=30)
-            if response.status_code == 200:
-                try:
-                    res_data = response.json()
-                    if 'files' in res_data and len(res_data['files']) > 0:
-                        url = res_data['files'][0]['url']
-                        logger.info(f"✅ Uploaded image to uguu.se: {url}")
-                        return url
-                except Exception:
-                    url = response.text.strip()
-                    if url.startswith('http'):
-                        logger.info(f"✅ Uploaded image to uguu.se (plain): {url}")
-                        return url
-            logger.warning(f"⚠️ uguu.se image upload failed (HTTP {response.status_code}): {response.text}")
-        except Exception as uguu_err:
-            logger.error(f"❌ uguu.se image upload exception: {uguu_err}")
-
         return None
-    
-    def upload_video(self, video_bytes: bytes) -> Optional[str]:
-        """Upload video to Uguu.se (free, anonymous, returns direct links) with 0x0.st and Catbox fallbacks"""
-        # Try uguu.se first
+
+    def upload_reel_resumable(
+        self,
+        video_path: str,
+        caption: str,
+        cover_url: Optional[str] = None,
+        share_to_feed: bool = True,
+        poll_timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Upload and publish an Instagram Reel via Graph API resumable upload (rupload)."""
+        creation_id: Optional[str] = None
         try:
-            logger.info(f"📤 Uploading video to uguu.se (size: {len(video_bytes)} bytes)...")
-            
-            files = {'files[]': ('reel.mp4', video_bytes, 'video/mp4')}
-            
-            response = requests.post(
-                'https://uguu.se/upload.php',
-                files=files,
-                timeout=120
-            )
-            
-            if response.status_code == 200:
-                try:
-                    res_data = response.json()
-                    if 'files' in res_data and len(res_data['files']) > 0:
-                        url = res_data['files'][0]['url']
-                        logger.info(f"✅ Uploaded video to uguu.se: {url}")
-                        return url
-                except Exception:
-                    url = response.text.strip()
-                    if url.startswith('http'):
-                        logger.info(f"✅ Uploaded video to uguu.se (plain): {url}")
-                        return url
-                logger.warning(f"⚠️ uguu.se returned unexpected response format: {response.text}")
-            else:
-                logger.warning(f"⚠️ uguu.se upload failed (HTTP {response.status_code}): {response.text}")
-                
-        except Exception as e:
-            logger.error(f"❌ uguu.se upload exception: {str(e)}")
-            
-        # Fallback to 0x0.st
+            if not video_path or not os.path.exists(video_path):
+                return {
+                    'success': False,
+                    'media_id': None,
+                    'post_id': None,
+                    'creation_id': None,
+                    'status_code': None,
+                    'error': f'Video file not found: {video_path}',
+                    'stage': 'validate',
+                }
+            file_size = os.path.getsize(video_path)
+            if file_size <= 0:
+                return {
+                    'success': False,
+                    'media_id': None,
+                    'post_id': None,
+                    'creation_id': None,
+                    'status_code': None,
+                    'error': f'Video file is empty: {video_path}',
+                    'stage': 'validate',
+                }
+        except OSError as e:
+            return {
+                'success': False,
+                'media_id': None,
+                'post_id': None,
+                'creation_id': None,
+                'status_code': None,
+                'error': f'Failed to inspect video file: {e}',
+                'stage': 'validate',
+            }
+
+        def _is_rate_limit(resp_data: Any) -> bool:
+            if not isinstance(resp_data, dict):
+                return False
+            err = resp_data.get('error')
+            if isinstance(err, dict):
+                if err.get('code') == 4:
+                    return True
+                msg = str(err.get('message', '')).lower()
+                if 'rate limit' in msg:
+                    return True
+            return False
+
+        # Step 1: Initialize resumable Reel upload container
         try:
-            logger.info(f"📤 Trying 0x0.st as fallback (size: {len(video_bytes)} bytes)...")
-            
-            files = {'file': ('reel.mp4', video_bytes, 'video/mp4')}
-            
-            response = requests.post(
-                'https://0x0.st',
-                files=files,
-                timeout=120
-            )
-            
-            if response.status_code == 200:
-                url = response.text.strip()
-                if url.startswith('http'):
-                    logger.info(f"✅ Uploaded video to 0x0.st: {url}")
-                    return url
+            init_url = f'https://graph.facebook.com/v21.0/{self.account_id}/media'
+            init_data: Dict[str, Any] = {
+                'media_type': 'REELS',
+                'upload_type': 'resumable',
+                'caption': caption,
+                'share_to_feed': 'true' if share_to_feed else 'false',
+                'access_token': self.access_token,
+            }
+            if isinstance(cover_url, str) and cover_url.strip().startswith(('http://', 'https://')):
+                init_data['cover_url'] = cover_url.strip()
+
+            init_resp = requests.post(init_url, data=init_data, timeout=(15, 30))
+            try:
+                init_json = init_resp.json()
+            except ValueError:
+                init_json = {}
+
+            if init_resp.status_code != 200 or not isinstance(init_json, dict) or not init_json.get('id') or not init_json.get('uri'):
+                err_msg = f'Init failed (HTTP {init_resp.status_code}): {init_resp.text}'
+                if _is_rate_limit(init_json):
+                    err_msg = f'Rate limit during init: {err_msg}'
+                return {
+                    'success': False,
+                    'media_id': None,
+                    'post_id': None,
+                    'creation_id': init_json.get('id') if isinstance(init_json, dict) else None,
+                    'status_code': None,
+                    'error': err_msg,
+                    'stage': 'init',
+                }
+
+            creation_id = str(init_json['id'])
+            upload_uri = str(init_json['uri'])
+        except (requests.RequestException, ValueError, OSError) as e:
+            return {
+                'success': False,
+                'media_id': None,
+                'post_id': None,
+                'creation_id': creation_id,
+                'status_code': None,
+                'error': f'Init exception: {e}',
+                'stage': 'init',
+            }
+
+        # Step 2: Stream binary video payload to rupload URI
+        try:
+            upload_headers = {
+                'Authorization': f'OAuth {self.access_token}',
+                'offset': '0',
+                'file_size': str(file_size),
+                'Content-Type': 'application/octet-stream',
+            }
+            with open(video_path, 'rb') as fp:
+                up_resp = requests.post(upload_uri, headers=upload_headers, data=fp, timeout=(15, 180))
+
+            try:
+                up_json = up_resp.json()
+            except ValueError:
+                up_json = {}
+
+            has_error = isinstance(up_json, dict) and ('error' in up_json or up_json.get('success') is False)
+            if up_resp.status_code != 200 or has_error:
+                err_msg = f'Upload failed (HTTP {up_resp.status_code}): {up_resp.text}'
+                if _is_rate_limit(up_json):
+                    err_msg = f'Rate limit during upload: {err_msg}'
+                return {
+                    'success': False,
+                    'media_id': None,
+                    'post_id': None,
+                    'creation_id': creation_id,
+                    'status_code': None,
+                    'error': err_msg,
+                    'stage': 'upload',
+                }
+        except (requests.RequestException, ValueError, OSError) as e:
+            return {
+                'success': False,
+                'media_id': None,
+                'post_id': None,
+                'creation_id': creation_id,
+                'status_code': None,
+                'error': f'Upload exception: {e}',
+                'stage': 'upload',
+            }
+
+        # Step 3: Poll container status until FINISHED
+        effective_timeout = poll_timeout if poll_timeout is not None else Config.REEL_POLL_TIMEOUT_SECONDS
+        start_time = time.monotonic()
+        deadline = start_time + max(0, effective_timeout)
+        status_url = f'https://graph.facebook.com/v21.0/{creation_id}'
+        first_poll = True
+        last_status_code: Optional[str] = None
+
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {
+                        'success': False,
+                        'media_id': None,
+                        'post_id': None,
+                        'creation_id': creation_id,
+                        'status_code': last_status_code or 'TIMEOUT',
+                        'error': f'Reel processing timed out after {effective_timeout}s',
+                        'stage': 'poll',
+                    }
+
+                if first_poll:
+                    sleep_sec = min(2.0, remaining)
+                    first_poll = False
                 else:
-                    logger.warning(f"⚠️ 0x0.st returned unexpected response: {url}")
-            else:
-                logger.warning(f"⚠️ 0x0.st upload failed (HTTP {response.status_code}): {response.text}")
-                
-        except Exception as e:
-            logger.error(f"❌ 0x0.st upload exception: {str(e)}")
-            
-        # Fallback to Catbox
+                    elapsed = time.monotonic() - start_time
+                    interval = 3.0 if elapsed < 30.0 else 5.0
+                    sleep_sec = min(interval, remaining)
+
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+
+                poll_resp = requests.get(
+                    status_url,
+                    params={'fields': 'status_code,status', 'access_token': self.access_token},
+                    timeout=(10, 20),
+                )
+                try:
+                    poll_json = poll_resp.json()
+                except ValueError:
+                    poll_json = {}
+
+                if poll_resp.status_code != 200 or not isinstance(poll_json, dict):
+                    err_msg = f'Poll failed (HTTP {poll_resp.status_code}): {poll_resp.text}'
+                    if _is_rate_limit(poll_json):
+                        err_msg = f'Rate limit during poll: {err_msg}'
+                    return {
+                        'success': False,
+                        'media_id': None,
+                        'post_id': None,
+                        'creation_id': creation_id,
+                        'status_code': last_status_code,
+                        'error': err_msg,
+                        'stage': 'poll',
+                    }
+
+                status_code = str(poll_json.get('status_code') or '').upper()
+                last_status_code = status_code or last_status_code
+
+                if status_code == 'FINISHED':
+                    break
+                if status_code in ('ERROR', 'EXPIRED'):
+                    detail = poll_json.get('status') or status_code
+                    return {
+                        'success': False,
+                        'media_id': None,
+                        'post_id': None,
+                        'creation_id': creation_id,
+                        'status_code': status_code,
+                        'error': f'Reel container processing failed ({status_code}): {detail}',
+                        'stage': 'poll',
+                    }
+        except (requests.RequestException, ValueError, OSError) as e:
+            return {
+                'success': False,
+                'media_id': None,
+                'post_id': None,
+                'creation_id': creation_id,
+                'status_code': last_status_code,
+                'error': f'Poll exception: {e}',
+                'stage': 'poll',
+            }
+
+        # Step 4: Publish finished Reel container
         try:
-            logger.info(f"📤 Trying Catbox as fallback (size: {len(video_bytes)} bytes)...")
-            
-            files = {'fileToUpload': ('video.mp4', video_bytes, 'video/mp4')}
-            data = {'reqtype': 'fileupload'}
-            
-            response = requests.post(
-                'https://catbox.moe/user/api.php',
-                files=files,
-                data=data,
-                timeout=60
+            pub_url = f'https://graph.facebook.com/v21.0/{self.account_id}/media_publish'
+            pub_resp = requests.post(
+                pub_url,
+                data={'creation_id': creation_id, 'access_token': self.access_token},
+                timeout=(15, 30),
             )
-            
+            try:
+                pub_json = pub_resp.json()
+            except ValueError:
+                pub_json = {}
+
+            if pub_resp.status_code != 200 or not isinstance(pub_json, dict) or not pub_json.get('id'):
+                err_msg = f'Publish failed (HTTP {pub_resp.status_code}): {pub_resp.text}'
+                if _is_rate_limit(pub_json):
+                    err_msg = f'Rate limit during publish: {err_msg}'
+                return {
+                    'success': False,
+                    'media_id': None,
+                    'post_id': None,
+                    'creation_id': creation_id,
+                    'status_code': 'FINISHED',
+                    'error': err_msg,
+                    'stage': 'publish',
+                }
+
+            post_id = str(pub_json['id'])
+            return {
+                'success': True,
+                'media_id': post_id,
+                'post_id': post_id,
+                'instagram_url': f'https://www.instagram.com/reel/{post_id}/',
+                'creation_id': creation_id,
+                'status_code': 'FINISHED',
+                'error': None,
+                'stage': 'done',
+            }
+        except (requests.RequestException, ValueError, OSError) as e:
+            return {
+                'success': False,
+                'media_id': None,
+                'post_id': None,
+                'creation_id': creation_id,
+                'status_code': 'FINISHED',
+                'error': f'Publish exception: {e}',
+                'stage': 'publish',
+            }
+
+    def upload_video(self, video_data) -> Optional[str]:
+        """Upload video (bytes/bytearray or str path) to tmpfiles.org with catbox.moe fallback."""
+        is_path = isinstance(video_data, (str, os.PathLike))
+        if is_path and not os.path.exists(video_data):
+            logger.error(f"❌ Video file does not exist for upload_video: {video_data}")
+            return None
+
+        # Host 1: tmpfiles.org
+        try:
+            if is_path:
+                with open(video_data, 'rb') as fp:
+                    response = requests.post(
+                        'https://tmpfiles.org/api/v1/upload',
+                        files={'file': ('reel.mp4', fp, 'video/mp4')},
+                        timeout=(10, 60),
+                    )
+            else:
+                raw_bytes = bytes(video_data)
+                response = requests.post(
+                    'https://tmpfiles.org/api/v1/upload',
+                    files={'file': ('reel.mp4', raw_bytes, 'video/mp4')},
+                    timeout=(10, 60),
+                )
+
+            if response.status_code == 200:
+                res_data = response.json()
+                raw_url = (res_data.get('data') or {}).get('url', '') if isinstance(res_data, dict) else ''
+                if isinstance(raw_url, str) and raw_url.startswith(('http://', 'https://')):
+                    if raw_url.startswith('https://tmpfiles.org/'):
+                        dl_url = 'https://tmpfiles.org/dl/' + raw_url[len('https://tmpfiles.org/'):]
+                    elif raw_url.startswith('http://tmpfiles.org/'):
+                        dl_url = 'https://tmpfiles.org/dl/' + raw_url[len('http://tmpfiles.org/'):]
+                    else:
+                        dl_url = raw_url
+                    logger.info(f"✅ Uploaded video to tmpfiles.org: {dl_url}")
+                    return dl_url
+                logger.warning(f"⚠️ tmpfiles.org returned unexpected response: {response.text}")
+            else:
+                logger.warning(f"⚠️ tmpfiles.org upload failed (HTTP {response.status_code}): {response.text}")
+        except Exception as e:
+            logger.warning(f"⚠️ tmpfiles.org upload exception: {e}")
+
+        # Host 2: catbox.moe
+        try:
+            if is_path:
+                with open(video_data, 'rb') as fp:
+                    response = requests.post(
+                        'https://catbox.moe/user/api.php',
+                        data={'reqtype': 'fileupload'},
+                        files={'fileToUpload': ('video.mp4', fp, 'video/mp4')},
+                        timeout=(10, 60),
+                    )
+            else:
+                raw_bytes = bytes(video_data)
+                response = requests.post(
+                    'https://catbox.moe/user/api.php',
+                    data={'reqtype': 'fileupload'},
+                    files={'fileToUpload': ('video.mp4', raw_bytes, 'video/mp4')},
+                    timeout=(10, 60),
+                )
+
             if response.status_code == 200:
                 url = response.text.strip()
                 if url.startswith('http'):
                     logger.info(f"✅ Uploaded video to Catbox: {url}")
                     return url
-                else:
-                    logger.warning(f"⚠️ Catbox returned unexpected response: {url}")
+                logger.warning(f"⚠️ Catbox returned unexpected response: {url}")
             else:
                 logger.warning(f"⚠️ Catbox upload failed (HTTP {response.status_code}): {response.text}")
-                
         except Exception as e:
-            logger.warning(f"⚠️ Catbox upload exception: {str(e)}")
-            
-        logger.error(f"❌ All video upload services failed")
+            logger.warning(f"⚠️ Catbox upload exception: {e}")
+
+        logger.error("❌ All video upload services failed")
         return None
     
     def get_article_image_url(self, article: Dict) -> Optional[str]:
@@ -1310,10 +1554,18 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                 local_image_path = None
             
             # Option to convert to Reel (currently disabled - enable by setting env var)
-            use_reels = os.getenv('USE_INSTAGRAM_REELS', 'false').lower() == 'true'
+            use_reels = (
+                bool(getattr(Config, 'USE_INSTAGRAM_REELS', False))
+                or os.getenv('USE_INSTAGRAM_REELS', 'false').strip().lower() == 'true'
+            )
+            allow_image_fallback = (
+                bool(getattr(Config, 'ALLOW_IMAGE_FALLBACK', False))
+                or os.getenv('ALLOW_IMAGE_FALLBACK', 'false').strip().lower() == 'true'
+            )
             video_path = None
             temp_img_path = local_image_path  # Use local file instead of re-downloading
             final_image_url = processed_image_url if processed_image_url else image_url  # Default
+            reel_upload_result = None
             
             if use_reels and processed_image_url:
                 logger.info("🎬 Converting to Instagram Reel...")
@@ -1367,30 +1619,14 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                         
                         if video_path:
                             logger.info(f"✅ Created video Reel: {video_path} (size: {os.path.getsize(video_path)} bytes)")
-                            # Upload video to Catbox (video hosting service)
-                            with open(video_path, 'rb') as vf:
-                                video_url = self.upload_video(vf.read())
-                                
-                            if video_url:
-                                logger.info(f"✅ Reel created and uploaded: {video_url}")
-                                final_image_url = video_url
-                            else:
-                                logger.warning("⚠️ Failed to upload Reel, using image")
-                                final_image_url = processed_image_url
-                            
-                            # Don't cleanup yet - we might need the video for YouTube
-                            logger.info(f"📹 Video saved for YouTube: {video_path}")
                         else:
-                            logger.warning("⚠️ Failed to create Reel (returned None), using image")
-                            final_image_url = processed_image_url
+                            logger.warning("⚠️ Failed to create Reel (returned None)")
                             video_path = None
                     except Exception as reel_error:
-                        logger.error(f"❌ Reel creation exception: {reel_error}, using image", exc_info=True)
-                        final_image_url = processed_image_url if processed_image_url else image_url
+                        logger.error(f"❌ Reel creation exception: {reel_error}", exc_info=True)
                         video_path = None
                 else:
                     logger.warning("⚠️ No image file available for video creation")
-                    final_image_url = processed_image_url
                     video_path = None
             else:
                 logger.info(f"ℹ️ Skipping video creation: use_reels={use_reels}, processed_image_url={bool(processed_image_url)}")
@@ -1402,12 +1638,48 @@ Provide ONLY the analysis, no extra labels or formatting:"""
             # Extract AI analysis for YouTube (it's the first part of the caption before hashtags)
             ai_analysis = self.generate_ai_analysis(article)
             
-            # Use final_image_url (could be video or image) for posting
-            # Don't overwrite it - it was already set correctly above
-            if not final_image_url:
-                final_image_url = processed_image_url if processed_image_url else image_url
-            
-            result = self.post_to_instagram_direct(final_image_url, caption)
+            if use_reels:
+                if video_path and os.path.exists(video_path):
+                    reel_upload_result = self.upload_reel_resumable(
+                        video_path=video_path,
+                        caption=caption,
+                        cover_url=None,
+                        share_to_feed=True,
+                    )
+                    if reel_upload_result.get('success'):
+                        result = reel_upload_result
+                    else:
+                        logger.warning(
+                            f"⚠️ Resumable Reel upload failed ({reel_upload_result.get('error')}), "
+                            "trying hosted video fallback..."
+                        )
+                        video_url = self.upload_video(video_path)
+                        if video_url:
+                            result = self.post_to_instagram_direct(video_url, caption)
+                        else:
+                            result = {
+                                'success': False,
+                                'error': reel_upload_result.get('error') or 'Hosted video upload failed',
+                            }
+                else:
+                    result = {
+                        'success': False,
+                        'error': 'Reel video creation failed',
+                    }
+                
+                if not result.get('success'):
+                    if allow_image_fallback:
+                        logger.warning("⚠️ Reel upload failed and ALLOW_IMAGE_FALLBACK=true; falling back to static image")
+                        if not final_image_url:
+                            final_image_url = processed_image_url if processed_image_url else image_url
+                        result = self.post_to_instagram_direct(final_image_url, caption)
+                    else:
+                        logger.error("Reel upload failed and ALLOW_IMAGE_FALLBACK=false; skipping static image fallback")
+            else:
+                # Use final_image_url (image) for posting
+                if not final_image_url:
+                    final_image_url = processed_image_url if processed_image_url else image_url
+                result = self.post_to_instagram_direct(final_image_url, caption)
             
             instagram_success = result['success']
             youtube_success = False
@@ -1631,24 +1903,91 @@ Provide ONLY the analysis, no extra labels or formatting:"""
         """
         Fetch the oldest pending pre-generated reel from MongoDB (qpost.reels)
         and atomically mark it as 'processing' to prevent duplicate execution across workers/restarts.
-        Automatically verifies against posting history and skips any duplicate reels.
-        
+        Recovers stale 'processing' records older than Config.REEL_STALE_PROCESSING_MINUTES,
+        and supports inline video_data, GridFS fallback, or local video_path.
+
         Returns:
             Dict representing the pending reel or None if none available
         """
         try:
             if self.db is not None and self.db.client is not None:
                 qpost_db = self.db.client.qpost
+                now = datetime.utcnow()
+                stale_cutoff = now - timedelta(minutes=Config.REEL_STALE_PROCESSING_MINUTES)
+                max_retries = Config.REEL_MAX_RETRIES
+
+                # Recover stale 'processing' documents atomically before claiming
+                try:
+                    stale_time_filter = {
+                        "$or": [
+                            {"processing_started_at": {"$lt": stale_cutoff}},
+                            {"processing_started_at": {"$exists": False}, "updated_at": {"$lt": stale_cutoff}},
+                            {"processing_started_at": {"$exists": False}, "updated_at": {"$exists": False}},
+                        ]
+                    }
+                    qpost_db.reels.update_many(
+                        {
+                            "status": "processing",
+                            "$and": [
+                                stale_time_filter,
+                                {
+                                    "$or": [
+                                        {"retry_count": {"$exists": False}},
+                                        {"retry_count": {"$lt": max_retries}},
+                                    ]
+                                },
+                            ],
+                        },
+                        {
+                            "$set": {
+                                "status": "pending",
+                                "processing_started_at": None,
+                                "updated_at": now,
+                                "last_error": f"Recovered from stale processing state (>{Config.REEL_STALE_PROCESSING_MINUTES}m)",
+                            }
+                        },
+                    )
+                    qpost_db.reels.update_many(
+                        {
+                            "status": "processing",
+                            "$and": [
+                                stale_time_filter,
+                                {"retry_count": {"$gte": max_retries}},
+                            ],
+                        },
+                        {
+                            "$set": {
+                                "status": "failed",
+                                "processing_started_at": None,
+                                "failed_at": now,
+                                "updated_at": now,
+                                "error_message": f"Exceeded max retries ({max_retries}) after stale processing",
+                                "last_error": f"Exceeded max retries ({max_retries}) after stale processing",
+                            }
+                        },
+                    )
+                except Exception as stale_err:
+                    logger.warning(f"⚠️ Stale reel recovery check failed: {stale_err}")
+
+                claim_query = {
+                    "status": "pending",
+                    "$or": [
+                        {"retry_count": {"$exists": False}},
+                        {"retry_count": {"$lt": max_retries}}
+                    ]
+                }
+
                 while True:
                     reel = qpost_db.reels.find_one_and_update(
-                        {"status": "pending"},
+                        claim_query,
                         {
                             "$set": {
                                 "status": "processing",
                                 "processing_started_at": datetime.utcnow()
                             }
                         },
-                        sort=[("created_at", 1)]
+                        sort=[("created_at", 1)],
+                        return_document=ReturnDocument.AFTER
                     )
                     if not reel:
                         return None
@@ -1656,8 +1995,18 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                     headline = reel.get('headline', '')
                     article_url = reel.get('article_url')
 
-                    # Deduplication guard: Check if reel was ever posted before
-                    if self.is_reel_already_posted(headline, article_url):
+                    # Deduplication guard: allow docs with partial platform IDs from earlier partial runs unless status == 'posted'
+                    platform_ids = reel.get('platform_ids') or {}
+                    has_partial_ids = any([
+                        reel.get('instagram_post_id'),
+                        reel.get('youtube_video_id'),
+                        reel.get('fb_post_id'),
+                        platform_ids.get('instagram'),
+                        platform_ids.get('youtube'),
+                        platform_ids.get('facebook')
+                    ])
+
+                    if reel.get('status') == 'posted' or (not has_partial_ids and self.is_reel_already_posted(headline, article_url)):
                         logger.warning(f"🚫 Reel '{headline[:50]}' was ALREADY posted in history! Marking duplicate_skipped.")
                         qpost_db.reels.update_one(
                             {"_id": reel["_id"]},
@@ -1665,20 +2014,49 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                                 "$set": {
                                     "status": "duplicate_skipped",
                                     "skipped_at": datetime.utcnow(),
+                                    "processing_started_at": None,
                                     "error": "Duplicate of previously posted reel"
                                 }
                             }
                         )
-                        continue  # Check the next pending reel in queue
+                        continue
 
-                    if not reel.get("video_data"):
-                        logger.warning(f"⚠️ Pre-generated reel missing video_data, marking failed: {headline[:50]}")
+                    # Payload resolution: inline video_data -> GridFS -> local video_path
+                    video_data = reel.get("video_data")
+                    if not video_data:
+                        gridfs_id = reel.get("gridfs_id") or reel.get("gridfs_file_id") or reel.get("video_file_id")
+                        if gridfs_id is not None:
+                            try:
+                                resolved_gridfs_id = ObjectId(gridfs_id) if isinstance(gridfs_id, str) and ObjectId.is_valid(gridfs_id) else gridfs_id
+                                fs = gridfs.GridFS(qpost_db)
+                                grid_out = fs.get(resolved_gridfs_id)
+                                video_data = grid_out.read()
+                                reel["video_data"] = video_data
+                            except Exception as gfs_err:
+                                logger.warning(f"⚠️ Failed to load GridFS payload {gridfs_id}: {gfs_err}")
+
+                    local_video_path = reel.get("video_path")
+                    has_local_video = bool(local_video_path and os.path.exists(local_video_path))
+
+                    if not video_data and not has_local_video:
+                        logger.warning(f"⚠️ Pre-generated reel missing video payload, marking failed: {headline[:50]}")
                         qpost_db.reels.update_one(
                             {"_id": reel["_id"]},
-                            {"$set": {"status": "failed", "error": "Missing video_data"}}
+                            {
+                                "$set": {
+                                    "status": "failed",
+                                    "processing_started_at": None,
+                                    "failed_at": datetime.utcnow(),
+                                    "error": "Missing video payload",
+                                    "error_message": "Missing video payload",
+                                    "last_error": "Missing video payload"
+                                }
+                            }
                         )
-                        continue  # Check the next pending reel in queue
+                        continue
 
+                    if "_id" in reel:
+                        reel["id"] = str(reel["_id"])
                     logger.info(f"🎬 Found and locked pre-generated reel in MongoDB: {headline[:50]}")
                     return reel
         except Exception as e:
@@ -1688,67 +2066,145 @@ Provide ONLY the analysis, no extra labels or formatting:"""
     def post_pending_reel_from_mongodb(self, reel: Dict) -> bool:
         """
         Post a pre-generated reel from MongoDB (qpost.reels) across Instagram, YouTube Shorts, and Facebook Page
-        
+        with per-platform idempotency, resumable Reels upload, and guaranteed state transition.
+
         Args:
             reel: MongoDB document from qpost.reels
-            
+
         Returns:
-            bool: True if posted successfully to at least one platform
+            bool: True if all enabled platforms succeeded
         """
+        reel_id = reel.get('_id') if isinstance(reel, dict) else None
+        qpost_db = None
         try:
-            reel_id = reel.get('_id')
+            if self.db is not None and getattr(self.db, 'client', None) is not None:
+                qpost_db = self.db.client.qpost
+        except Exception:
+            qpost_db = None
+
+        temp_video_file = None
+        temp_thumb_file = None
+        finalized = False
+
+        def _persist_platform_success(platform: str, top_field: str, platform_id: Any) -> None:
+            if qpost_db is None or reel_id is None:
+                return
+            try:
+                qpost_db.reels.update_one(
+                    {'_id': reel_id},
+                    {
+                        '$set': {
+                            top_field: platform_id,
+                            f'platform_ids.{platform}': platform_id,
+                            f'platform_status.{platform}': 'posted',
+                            'updated_at': datetime.utcnow()
+                        }
+                    }
+                )
+            except Exception as p_err:
+                logger.warning(f"⚠️ Could not persist {platform} platform ID: {p_err}")
+
+        def _record_failure(err_msg: str) -> None:
+            nonlocal finalized
+            if finalized or qpost_db is None or reel_id is None:
+                return
+            finalized = True
+            try:
+                current_retries = int(reel.get('retry_count', 0) or 0)
+                next_retry = current_retries + 1
+                now = datetime.utcnow()
+                if next_retry < Config.REEL_MAX_RETRIES:
+                    qpost_db.reels.update_one(
+                        {'_id': reel_id},
+                        {
+                            '$set': {
+                                'status': 'pending',
+                                'retry_count': next_retry,
+                                'processing_started_at': None,
+                                'updated_at': now,
+                                'error_message': err_msg,
+                                'last_error': err_msg
+                            }
+                        }
+                    )
+                else:
+                    qpost_db.reels.update_one(
+                        {'_id': reel_id},
+                        {
+                            '$set': {
+                                'status': 'failed',
+                                'retry_count': next_retry,
+                                'processing_started_at': None,
+                                'failed_at': now,
+                                'updated_at': now,
+                                'error_message': err_msg,
+                                'last_error': err_msg
+                            }
+                        }
+                    )
+            except Exception as f_err:
+                logger.warning(f"⚠️ Could not update failure state in qpost.reels: {f_err}")
+
+        try:
             headline = reel.get('headline', 'News Update')
             caption = reel.get('caption', '')
             article_url = reel.get('article_url', '')
             ai_analysis = reel.get('ai_analysis', '')
             video_data = reel.get('video_data')
-            
+
             logger.info(f"\n🚀 Processing pre-generated reel from MongoDB: {headline[:60]}...")
-            
-            # Secondary deduplication check before uploading to external platforms
-            if self.is_reel_already_posted(headline, article_url):
+
+            platform_ids = dict(reel.get('platform_ids') or {})
+            existing_ig_id = reel.get('instagram_post_id') or platform_ids.get('instagram')
+            existing_yt_id = reel.get('youtube_video_id') or platform_ids.get('youtube')
+            existing_fb_id = reel.get('fb_post_id') or platform_ids.get('facebook')
+            has_partial_ids = bool(existing_ig_id or existing_yt_id or existing_fb_id)
+
+            # Secondary deduplication check (do not block partial retries)
+            if not has_partial_ids and self.is_reel_already_posted(headline, article_url):
                 logger.error(f"🚫 Secondary check: Reel '{headline[:50]}' was already posted previously! Aborting post.")
-                try:
-                    qpost_db = self.db.client.qpost
-                    qpost_db.reels.update_one(
-                        {"_id": reel_id},
-                        {"$set": {"status": "duplicate_skipped", "skipped_at": datetime.utcnow()}}
-                    )
-                except Exception:
-                    pass
+                if qpost_db is not None and reel_id is not None:
+                    try:
+                        qpost_db.reels.update_one(
+                            {"_id": reel_id},
+                            {"$set": {"status": "duplicate_skipped", "processing_started_at": None, "skipped_at": datetime.utcnow()}}
+                        )
+                        finalized = True
+                    except Exception:
+                        pass
                 return False
-            
+
+            # Resolve video payload if needed (inline -> GridFS -> local path)
             if not video_data:
-                logger.error("❌ Pre-generated reel has no video_data")
+                gridfs_id = reel.get("gridfs_id") or reel.get("gridfs_file_id") or reel.get("video_file_id")
+                if gridfs_id is not None and qpost_db is not None:
+                    try:
+                        resolved_gridfs_id = ObjectId(gridfs_id) if isinstance(gridfs_id, str) and ObjectId.is_valid(gridfs_id) else gridfs_id
+                        fs = gridfs.GridFS(qpost_db)
+                        video_data = fs.get(resolved_gridfs_id).read()
+                    except Exception as gfs_err:
+                        logger.warning(f"⚠️ GridFS read failed in post_pending_reel: {gfs_err}")
+
+            provided_video_path = reel.get('video_path')
+            if provided_video_path and os.path.exists(provided_video_path):
+                video_path = provided_video_path
+            elif video_data:
+                temp_video = tempfile.NamedTemporaryFile(delete=False, suffix='.mp4')
+                temp_video.write(video_data)
+                temp_video.close()
+                temp_video_file = temp_video.name
+                video_path = temp_video.name
+            else:
+                logger.error("❌ Pre-generated reel has no video_data or valid video_path")
+                _record_failure("Missing video payload")
                 return False
-                
-            # Write video_data to temporary file
-            temp_video = tempfile.NamedTemporaryFile(delete=False, suffix='.mp4')
-            temp_video.write(video_data)
-            temp_video.close()
-            video_path = temp_video.name
-            
-            # Upload video to CDN for Instagram
-            video_url = self.upload_video(video_data)
-            if not video_url:
-                logger.error("❌ Failed to upload pre-generated reel to video host")
-                if os.path.exists(video_path):
-                    os.unlink(video_path)
-                return False
-                
-            instagram_success = False
-            youtube_success = False
-            facebook_success = False
-            
+
             # Prepare thumbnail/cover for all platforms
             thumbnail_data = reel.get('thumbnail_data')
             thumbnail_path = reel.get('thumbnail_path')
             cover_url = reel.get('cover_url')
-            
-            temp_thumb_file = None
             local_thumbnail_path = None
-            
-            # 1. Resolve local thumbnail path for YouTube and Facebook
+
             if thumbnail_path and os.path.exists(thumbnail_path):
                 local_thumbnail_path = thumbnail_path
             elif thumbnail_data:
@@ -1762,8 +2218,7 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                 except Exception as t_err:
                     logger.warning(f"⚠️ Could not dump thumbnail_data to temp file: {t_err}")
 
-            # 2. Resolve public cover_url for Instagram
-            if not cover_url:
+            if not cover_url and not existing_ig_id:
                 if thumbnail_data:
                     logger.info("📤 Hosting thumbnail_data for Instagram cover_url...")
                     cover_url = self.upload_image(thumbnail_data)
@@ -1774,142 +2229,190 @@ Provide ONLY the analysis, no extra labels or formatting:"""
                             cover_url = self.upload_image(tf.read())
                     except Exception as tf_err:
                         logger.warning(f"⚠️ Could not upload local thumbnail to image host: {tf_err}")
-            
-            if cover_url:
-                logger.info(f"✅ Ready cover_url for Instagram: {cover_url}")
-            if local_thumbnail_path:
-                logger.info(f"✅ Ready local thumbnail path for YouTube/Facebook: {local_thumbnail_path}")
-            
-            # 1. Instagram Post
-            try:
-                logger.info("📤 Posting pre-generated reel to Instagram...")
-                ig_res = self.post_to_instagram_direct(video_url, caption, cover_url=cover_url)
-                instagram_success = ig_res.get('success', False)
-                if instagram_success:
-                    logger.info(f"✅ Instagram Reel posted! ID: {ig_res.get('post_id')}")
-            except Exception as ig_err:
-                logger.warning(f"⚠️ Instagram posting exception: {ig_err}")
-                ig_res = {'success': False, 'error': str(ig_err)}
-                
-            # 2. YouTube Shorts Post
-            yt_res = {}
-            if self.youtube_uploader:
-                try:
-                    logger.info("🎬 Uploading pre-generated reel to YouTube Shorts...")
-                    article_data = {
-                        'title': headline,
-                        'url': article_url,
-                        'caption': caption,
-                        'abstract': ai_analysis
-                    }
-                    yt_res = self.youtube_uploader.create_short_from_article(
-                        video_path=video_path,
-                        article=article_data,
-                        ai_analysis=ai_analysis,
-                        thumbnail_path=local_thumbnail_path
-                    )
-                    youtube_success = yt_res.get('success', False)
-                    if youtube_success:
-                        logger.info(f"✅ YouTube Short uploaded! ID: {yt_res.get('video_id')}")
-                except Exception as yt_err:
-                    logger.warning(f"⚠️ YouTube upload exception: {yt_err}")
-                    
-            # 3. Facebook Page Post
-            fb_res = {}
-            if self.facebook_uploader and self.facebook_uploader.is_configured():
-                try:
-                    logger.info("📢 Uploading pre-generated reel to Facebook Page...")
-                    article_data = {
-                        'title': headline,
-                        'url': article_url,
-                        'caption': caption,
-                        'abstract': ai_analysis
-                    }
-                    fb_res = self.facebook_uploader.upload_video_from_article(
-                        video_path=video_path,
-                        article=article_data,
-                        ai_analysis=ai_analysis,
-                        thumbnail_path=local_thumbnail_path
-                    )
-                    facebook_success = fb_res.get('success', False)
-                    if facebook_success:
-                        logger.info(f"✅ Facebook Page Reel uploaded! ID: {fb_res.get('post_id')}")
-                except Exception as fb_err:
-                    logger.warning(f"⚠️ Facebook upload exception: {fb_err}")
 
-            # Cleanup temporary files
-            try:
-                if os.path.exists(video_path):
-                    os.unlink(video_path)
-                if temp_thumb_file and os.path.exists(temp_thumb_file):
-                    os.unlink(temp_thumb_file)
-            except Exception:
-                pass
-                
-            # Update databases
-            if instagram_success or youtube_success or facebook_success:
-                logger.info("🎉 Pre-generated reel posted successfully to at least one platform!")
-                # Update qpost.reels status to posted
+            errors = []
+
+            # 1. Instagram Post (idempotent + resumable primary + hosted fallback)
+            instagram_success = bool(existing_ig_id)
+            ig_post_id = existing_ig_id
+            if instagram_success:
+                logger.info(f"⏭️ Skipping Instagram upload; already posted (ID: {existing_ig_id})")
+            else:
+                ig_res = {'success': False}
                 try:
-                    qpost_db = self.db.client.qpost
-                    qpost_db.reels.update_one(
-                        {'_id': reel_id},
-                        {
-                            '$set': {
-                                'status': 'posted',
-                                'posted_at': datetime.utcnow(),
-                                'instagram_post_id': ig_res.get('post_id') if instagram_success else None,
-                                'youtube_video_id': yt_res.get('video_id') if youtube_success else None,
-                                'fb_post_id': fb_res.get('post_id') if facebook_success else None
-                            },
-                            '$unset': {
-                                'video_data': '',
-                                'thumbnail_data': ''
-                            }
-                        }
+                    logger.info("📤 Posting pre-generated reel to Instagram via resumable upload...")
+                    ig_res = self.upload_reel_resumable(
+                        video_path=video_path,
+                        caption=caption,
+                        cover_url=cover_url,
+                        share_to_feed=True
                     )
-                except Exception as qp_err:
-                    logger.warning(f"⚠️ Could not update qpost.reels status: {qp_err}")
-                    
-                # Also save to backinsta.posted_articles for analytics
+                    if not ig_res.get('success'):
+                        logger.warning(f"⚠️ Resumable reel upload failed ({ig_res.get('error')}); trying hosted video fallback...")
+                        video_url = self.upload_video(video_path)
+                        if video_url:
+                            ig_res = self.post_to_instagram_direct(video_url, caption, cover_url=cover_url)
+                        else:
+                            ig_res = {'success': False, 'error': ig_res.get('error') or 'Hosted video upload fallback failed'}
+                except Exception as ig_err:
+                    logger.warning(f"⚠️ Instagram posting exception: {ig_err}")
+                    ig_res = {'success': False, 'error': str(ig_err)}
+
+                instagram_success = bool(ig_res.get('success', False))
+                if instagram_success:
+                    ig_post_id = ig_res.get('post_id') or ig_res.get('media_id')
+                    logger.info(f"✅ Instagram Reel posted! ID: {ig_post_id}")
+                    _persist_platform_success('instagram', 'instagram_post_id', ig_post_id)
+                else:
+                    errors.append(f"Instagram: {ig_res.get('error', 'unknown error')}")
+
+            # 2. YouTube Shorts Post (if enabled)
+            yt_enabled = bool(self.youtube_uploader)
+            youtube_success = bool(existing_yt_id) if yt_enabled else True
+            yt_video_id = existing_yt_id
+            if yt_enabled:
+                if existing_yt_id:
+                    logger.info(f"⏭️ Skipping YouTube upload; already posted (ID: {existing_yt_id})")
+                else:
+                    try:
+                        logger.info("🎬 Uploading pre-generated reel to YouTube Shorts...")
+                        article_data = {
+                            'title': headline,
+                            'url': article_url,
+                            'caption': caption,
+                            'abstract': ai_analysis
+                        }
+                        yt_res = self.youtube_uploader.create_short_from_article(
+                            video_path=video_path,
+                            article=article_data,
+                            ai_analysis=ai_analysis,
+                            thumbnail_path=local_thumbnail_path
+                        )
+                        youtube_success = bool(yt_res.get('success', False))
+                        if youtube_success:
+                            yt_video_id = yt_res.get('video_id')
+                            logger.info(f"✅ YouTube Short uploaded! ID: {yt_video_id}")
+                            _persist_platform_success('youtube', 'youtube_video_id', yt_video_id)
+                        else:
+                            errors.append(f"YouTube: {yt_res.get('error', 'upload failed')}")
+                    except Exception as yt_err:
+                        logger.warning(f"⚠️ YouTube upload exception: {yt_err}")
+                        youtube_success = False
+                        errors.append(f"YouTube: {yt_err}")
+
+            # 3. Facebook Page Post (if enabled)
+            fb_enabled = bool(self.facebook_uploader and self.facebook_uploader.is_configured())
+            facebook_success = bool(existing_fb_id) if fb_enabled else True
+            fb_post_id = existing_fb_id
+            if fb_enabled:
+                if existing_fb_id:
+                    logger.info(f"⏭️ Skipping Facebook upload; already posted (ID: {existing_fb_id})")
+                else:
+                    try:
+                        logger.info("📢 Uploading pre-generated reel to Facebook Page...")
+                        article_data = {
+                            'title': headline,
+                            'url': article_url,
+                            'caption': caption,
+                            'abstract': ai_analysis
+                        }
+                        fb_res = self.facebook_uploader.upload_video_from_article(
+                            video_path=video_path,
+                            article=article_data,
+                            ai_analysis=ai_analysis,
+                            thumbnail_path=local_thumbnail_path
+                        )
+                        facebook_success = bool(fb_res.get('success', False))
+                        if facebook_success:
+                            fb_post_id = fb_res.get('post_id')
+                            logger.info(f"✅ Facebook Page Reel uploaded! ID: {fb_post_id}")
+                            _persist_platform_success('facebook', 'fb_post_id', fb_post_id)
+                        else:
+                            errors.append(f"Facebook: {fb_res.get('error', 'upload failed')}")
+                    except Exception as fb_err:
+                        logger.warning(f"⚠️ Facebook upload exception: {fb_err}")
+                        facebook_success = False
+                        errors.append(f"Facebook: {fb_err}")
+
+            all_succeeded = instagram_success and youtube_success and facebook_success
+            if all_succeeded:
+                logger.info("🎉 Pre-generated reel posted successfully to all enabled platforms!")
+                now = datetime.utcnow()
+                if qpost_db is not None and reel_id is not None:
+                    try:
+                        final_platform_ids = dict(platform_ids)
+                        final_platform_status = dict(reel.get('platform_status') or {})
+                        if ig_post_id:
+                            final_platform_ids['instagram'] = ig_post_id
+                            final_platform_status['instagram'] = 'posted'
+                        if yt_video_id:
+                            final_platform_ids['youtube'] = yt_video_id
+                            final_platform_status['youtube'] = 'posted'
+                        if fb_post_id:
+                            final_platform_ids['facebook'] = fb_post_id
+                            final_platform_status['facebook'] = 'posted'
+
+                        qpost_db.reels.update_one(
+                            {'_id': reel_id},
+                            {
+                                '$set': {
+                                    'status': 'posted',
+                                    'posted_at': now,
+                                    'processing_started_at': None,
+                                    'error_message': None,
+                                    'last_error': None,
+                                    'instagram_post_id': ig_post_id,
+                                    'youtube_video_id': yt_video_id,
+                                    'fb_post_id': fb_post_id,
+                                    'platform_ids': final_platform_ids,
+                                    'platform_status': final_platform_status
+                                },
+                                '$unset': {
+                                    'video_data': '',
+                                    'thumbnail_data': ''
+                                }
+                            }
+                        )
+                        finalized = True
+                    except Exception as qp_err:
+                        logger.warning(f"⚠️ Could not update qpost.reels status: {qp_err}")
+
                 try:
                     if self.db is not None:
                         self.db.mark_as_posted(
                             {'title': headline, 'url': article_url, 'section': reel.get('section', 'news')},
                             {
-                                'post_id': ig_res.get('post_id') if instagram_success else None,
-                                'youtube_video_id': yt_res.get('video_id') if youtube_success else None,
-                                'fb_post_id': fb_res.get('post_id') if facebook_success else None
+                                'post_id': ig_post_id,
+                                'youtube_video_id': yt_video_id,
+                                'fb_post_id': fb_post_id
                             }
                         )
                 except Exception as bi_err:
                     logger.warning(f"⚠️ Could not save to backinsta.posted_articles: {bi_err}")
-                    
+
                 return True
             else:
-                logger.error("❌ All platforms failed for pre-generated reel")
-                try:
-                    qpost_db = self.db.client.qpost
-                    qpost_db.reels.update_one(
-                        {'_id': reel_id},
-                        {
-                            '$set': {
-                                'status': 'failed',
-                                'error_message': 'All platforms failed',
-                                'failed_at': datetime.utcnow()
-                            },
-                            '$inc': {'retry_count': 1}
-                        }
-                    )
-                except Exception:
-                    pass
+                err_summary = "; ".join(errors) if errors else "One or more enabled platforms failed"
+                logger.error(f"❌ Incomplete reel posting ({err_summary})")
+                _record_failure(err_summary)
                 return False
-                
+
         except Exception as e:
             logger.error(f"❌ Error in post_pending_reel_from_mongodb: {e}")
             import traceback
             traceback.print_exc()
+            _record_failure(str(e))
             return False
+        finally:
+            try:
+                if temp_video_file and os.path.exists(temp_video_file):
+                    os.unlink(temp_video_file)
+                if temp_thumb_file and os.path.exists(temp_thumb_file):
+                    os.unlink(temp_thumb_file)
+            except Exception:
+                pass
+            if not finalized:
+                _record_failure("Unexpected exit before completion")
     
     def run_posting_cycle(self, section: str = 'home', max_posts: int = 3):
         """

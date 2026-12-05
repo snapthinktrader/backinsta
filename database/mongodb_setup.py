@@ -6,7 +6,7 @@ Creates collections and provides connection utilities
 import os
 from pymongo import MongoClient
 from dotenv import load_dotenv
-from datetime import datetime
+from datetime import datetime, timedelta
 from bson.binary import Binary
 import gridfs
 
@@ -445,7 +445,6 @@ def check_and_cleanup_if_needed(threshold: float = 0.60) -> bool:
             fresh_stats = db.command('dbstats')
             fresh_data_mb = fresh_stats.get('dataSize', 0) / (1024 * 1024)
             if (fresh_data_mb / FREE_TIER_LIMIT_MB) >= CLEANUP_THRESHOLD:
-                from datetime import timedelta
                 cutoff = datetime.now() - timedelta(days=14)
                 del_res = db.reels.delete_many({
                     'status': 'posted',

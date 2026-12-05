@@ -50,6 +50,13 @@ class Config:
     MAX_CAPTION_LENGTH = int(os.getenv('MAX_CAPTION_LENGTH', '500'))
     MAX_ABSTRACT_LENGTH = int(os.getenv('MAX_ABSTRACT_LENGTH', '150'))
     
+    # Reels & Video Configuration
+    USE_INSTAGRAM_REELS = os.getenv('USE_INSTAGRAM_REELS', 'false').strip().lower() == 'true'
+    ALLOW_IMAGE_FALLBACK = os.getenv('ALLOW_IMAGE_FALLBACK', 'false').strip().lower() == 'true'
+    REEL_POLL_TIMEOUT_SECONDS = int(os.getenv('REEL_POLL_TIMEOUT_SECONDS', '120'))
+    REEL_MAX_RETRIES = int(os.getenv('REEL_MAX_RETRIES', '3'))
+    REEL_STALE_PROCESSING_MINUTES = int(os.getenv('REEL_STALE_PROCESSING_MINUTES', '15'))
+    
     # Scheduling (in hours)
     SCHEDULE_HOME_HOURS = int(os.getenv('SCHEDULE_HOME_HOURS', '4'))
     SCHEDULE_TECH_HOURS = int(os.getenv('SCHEDULE_TECH_HOURS', '6'))
